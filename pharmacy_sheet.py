@@ -6,6 +6,8 @@ import gspread
 import streamlit as st
 from google.oauth2.service_account import Credentials
 
+from license_match import find_license_match, license_link_updates
+
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
     "https://www.googleapis.com/auth/drive",
@@ -784,3 +786,79 @@ def save_user_license(email: str = "", fields: dict = None, phone: str = "") -> 
                 ws.batch_update(data, value_input_option="RAW")
             return bool(data)
     return False
+
+
+def submit_user_license(email: str = "", fields: dict = None, phone: str = "") -> dict:
+    """Save the license form, then auto-approve (or copy a denied/suspended
+    status) if that AZ license already belongs to another Users row.
+
+    Returns {"saved": bool, "status": str, "auto": bool}.
+    "auto" is True only when we changed the new row's status from a match.
+    Never logs license numbers or other personal details.
+    """
+    fields = fields or {}
+    saved = save_user_license(email=email, fields=fields, phone=phone)
+    if not saved:
+        return {"saved": False, "status": "pending", "auto": False}
+
+    email = (email or "").strip().lower()
+    phone = (phone or "").strip()
+    license_number = str(fields.get("license_number", "")).strip()
+
+    ws = _users_ws()
+    headers = _ensure_users_phone_column(ws)
+    records = ws.get_all_records()
+    source = find_license_match(
+        records, license_number, skip_email=email, skip_phone=phone,
+    )
+    if source is None:
+        return {"saved": True, "status": "pending", "auto": False}
+
+    phone_key = _phone_digits_key(phone)
+    new_idx, new_row = None, None
+    source_idx = None
+    for i, row in enumerate(records, start=2):
+        if new_idx is None:
+            if email and str(row.get("email", "")).strip().lower() == email:
+                new_idx, new_row = i, row
+            elif phone_key and _phone_digits_key(str(row.get("phone", ""))) == phone_key:
+                new_idx, new_row = i, row
+        if source_idx is None and row is source:
+            source_idx = i
+
+    if new_idx is None or source_idx is None or new_idx == source_idx:
+        return {"saved": True, "status": "pending", "auto": False}
+
+    # The form just wrote license fields onto the new row; use the updated
+    # values so we only copy blanks from the matched profile.
+    merged = dict(new_row)
+    for k, v in fields.items():
+        if v is not None and str(v).strip():
+            merged[k] = str(v).strip()
+
+    new_updates, source_updates = license_link_updates(
+        merged,
+        source,
+        new_phone=phone or str(new_row.get("phone", "")),
+        approved_at=_phoenix_now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    batch = []
+    for col, val in new_updates.items():
+        if col in headers:
+            batch.append({
+                "range": gspread.utils.rowcol_to_a1(new_idx, headers.index(col) + 1),
+                "values": [[val]],
+            })
+    for col, val in source_updates.items():
+        if col in headers:
+            batch.append({
+                "range": gspread.utils.rowcol_to_a1(source_idx, headers.index(col) + 1),
+                "values": [[val]],
+            })
+    if batch:
+        ws.batch_update(batch, value_input_option="RAW")
+
+    new_status = str(new_updates.get("status") or "pending").strip().lower()
+    if new_status not in USER_STATUSES:
+        new_status = "pending"
+    return {"saved": True, "status": new_status, "auto": True}

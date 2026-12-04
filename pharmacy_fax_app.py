@@ -13,7 +13,7 @@ import importlib
 import pharmacy_sheet as _ps
 importlib.reload(_ps)  # make sure Streamlit uses the latest pharmacy_sheet.py
 from pharmacy_sheet import search_pharmacies, add_pharmacy, digits_only, add_feedback
-from pharmacy_sheet import log_sign_in, get_user_status, get_user_status_by_phone, save_user_license
+from pharmacy_sheet import log_sign_in, get_user_status, get_user_status_by_phone, submit_user_license
 from pharmacy_sheet import (
     log_fax,
     update_fax_log,
@@ -531,6 +531,8 @@ def _users_gate():
             status = "approved"
         st.session_state[key] = status
     if status == "approved":
+        if st.session_state.pop("_license_auto_ok", False):
+            st.success("You're in. Your license already matches an approved profile.")
         return
     st.title("Rx Transfer Fax")
     if status == "pending":
@@ -546,7 +548,7 @@ def _users_gate():
             f_city = st.text_input("Pharmacy city")
             if st.form_submit_button("Submit license"):
                 try:
-                    ok = save_user_license(
+                    result = submit_user_license(
                         email=email,
                         phone=phone,
                         fields={
@@ -556,10 +558,20 @@ def _users_gate():
                             "pharmacy_state": "AZ",
                         },
                     )
-                    if ok:
-                        st.success("Saved. We'll verify with the AZ Board of Pharmacy.")
-                    else:
+                    if not result or not result.get("saved"):
                         st.error("Couldn't save. Try again.")
+                    else:
+                        new_status = str(result.get("status") or "pending").strip().lower()
+                        if new_status == "approved":
+                            # Drop the cached pending status so the next run lets them in.
+                            st.session_state.pop(key, None)
+                            st.session_state["_license_auto_ok"] = True
+                            st.rerun()
+                        elif new_status in ("denied", "suspended"):
+                            st.session_state[key] = new_status
+                            st.rerun()
+                        else:
+                            st.success("Saved. We'll verify with the AZ Board of Pharmacy.")
                 except Exception:
                     st.error("Couldn't save right now. Try again in a minute.")
     elif status in ("denied", "suspended"):
