@@ -1,12 +1,15 @@
-"""Offline tests for store profiles and idle-timeout logic."""
+"""Offline tests for store profiles and same-day (midnight) session expiry."""
 
 import unittest
+from datetime import datetime
 
-from idle_timeout import (
-    DEFAULT_IDLE_TIMEOUT_MINUTES,
-    idle_timeout_minutes,
-    is_idle,
-    remaining_idle_ms,
+from session_expiry import (
+    OLD_COOKIE_TTL_SECONDS,
+    PHOENIX,
+    cookie_expiry_ts,
+    end_of_sign_in_day,
+    is_session_expired,
+    remaining_ms,
 )
 from store_profiles import (
     DEFAULT_STORE_ID,
@@ -19,40 +22,82 @@ from store_profiles import (
 )
 
 
-class IdleTimeoutMinutesTests(unittest.TestCase):
-    def test_default_when_blank_or_invalid(self):
-        self.assertEqual(idle_timeout_minutes(None), DEFAULT_IDLE_TIMEOUT_MINUTES)
-        self.assertEqual(idle_timeout_minutes(""), 30)
-        self.assertEqual(idle_timeout_minutes("nope"), 30)
-        self.assertEqual(idle_timeout_minutes(0), 30)
-        self.assertEqual(idle_timeout_minutes(-5), 30)
-
-    def test_parses_int_and_numeric_string(self):
-        self.assertEqual(idle_timeout_minutes(15), 15)
-        self.assertEqual(idle_timeout_minutes(" 45 "), 45)
-        self.assertEqual(idle_timeout_minutes("30.0"), 30)
+def phoenix_ts(*parts) -> float:
+    return datetime(*parts, tzinfo=PHOENIX).timestamp()
 
 
-class IsIdleTests(unittest.TestCase):
-    def test_no_prior_activity_is_not_idle(self):
-        self.assertFalse(is_idle(1_000_000, None, 30))
+class EndOfSignInDayTests(unittest.TestCase):
+    def test_midday_expires_at_next_midnight(self):
+        signed = phoenix_ts(2026, 12, 5, 10, 0, 0)
+        expires = end_of_sign_in_day(signed)
+        self.assertEqual(
+            datetime.fromtimestamp(expires, PHOENIX),
+            datetime(2026, 12, 6, 0, 0, 0, tzinfo=PHOENIX),
+        )
+        self.assertFalse(is_session_expired(signed, expires))
+        self.assertFalse(is_session_expired(expires - 1, expires))
+        self.assertTrue(is_session_expired(expires, expires))
+        self.assertTrue(is_session_expired(expires + 1, expires))
 
-    def test_boundary_at_exactly_timeout(self):
-        start = 1_000_000.0
-        self.assertFalse(is_idle(start + 30 * 60 - 1, start, 30))
-        self.assertTrue(is_idle(start + 30 * 60, start, 30))
-        self.assertTrue(is_idle(start + 30 * 60 + 1, start, 30))
+    def test_late_evening_still_expires_that_night(self):
+        signed = phoenix_ts(2026, 12, 5, 23, 59, 59)
+        expires = end_of_sign_in_day(signed)
+        self.assertEqual(
+            datetime.fromtimestamp(expires, PHOENIX),
+            datetime(2026, 12, 6, 0, 0, 0, tzinfo=PHOENIX),
+        )
 
-    def test_custom_window(self):
-        start = 500.0
-        self.assertFalse(is_idle(start + 59, start, 1))
-        self.assertTrue(is_idle(start + 60, start, 1))
+    def test_exactly_midnight_belongs_to_the_new_day(self):
+        signed = phoenix_ts(2026, 12, 6, 0, 0, 0)
+        expires = end_of_sign_in_day(signed)
+        self.assertEqual(
+            datetime.fromtimestamp(expires, PHOENIX),
+            datetime(2026, 12, 7, 0, 0, 0, tzinfo=PHOENIX),
+        )
 
     def test_remaining_ms(self):
-        start = 1_000.0
-        self.assertEqual(remaining_idle_ms(start, start, 1), 60_000)
-        self.assertEqual(remaining_idle_ms(start + 60, start, 1), 0)
-        self.assertEqual(remaining_idle_ms(start, None, 1), 60_000)
+        expires = phoenix_ts(2026, 12, 6, 0, 0, 0)
+        now = phoenix_ts(2026, 12, 5, 23, 59, 0)
+        self.assertEqual(remaining_ms(now, expires), 60_000)
+        self.assertEqual(remaining_ms(expires, expires), 0)
+        self.assertEqual(remaining_ms(now, None), 0)
+
+
+class CookieExpiryMappingTests(unittest.TestCase):
+    def test_old_30_day_cookie_from_today_lasts_until_tonight(self):
+        issued = phoenix_ts(2026, 12, 5, 9, 0, 0)
+        payload = {"x": issued + OLD_COOKIE_TTL_SECONDS}
+        now = phoenix_ts(2026, 12, 5, 15, 0, 0)
+        expires = cookie_expiry_ts(payload, now)
+        self.assertEqual(expires, end_of_sign_in_day(issued))
+        self.assertFalse(is_session_expired(now, expires))
+        self.assertTrue(is_session_expired(phoenix_ts(2026, 12, 6, 0, 0, 0), expires))
+
+    def test_old_30_day_cookie_from_yesterday_is_already_expired(self):
+        issued = phoenix_ts(2026, 12, 4, 16, 0, 0)
+        payload = {"x": issued + OLD_COOKIE_TTL_SECONDS}
+        now = phoenix_ts(2026, 12, 5, 10, 0, 0)
+        expires = cookie_expiry_ts(payload, now)
+        self.assertTrue(is_session_expired(now, expires))
+
+    def test_v2_idle_cookie_still_valid_extends_to_tonight(self):
+        now = phoenix_ts(2026, 12, 5, 10, 0, 0)
+        payload = {"v": 2, "x": now + 30 * 60}
+        expires = cookie_expiry_ts(payload, now)
+        self.assertEqual(expires, end_of_sign_in_day(now))
+        self.assertFalse(is_session_expired(now, expires))
+
+    def test_v2_idle_cookie_already_expired_stays_expired(self):
+        now = phoenix_ts(2026, 12, 5, 10, 0, 0)
+        payload = {"v": 2, "x": now - 1}
+        expires = cookie_expiry_ts(payload, now)
+        self.assertTrue(is_session_expired(now, expires))
+
+    def test_v3_uses_x_as_expiry(self):
+        now = phoenix_ts(2026, 12, 5, 10, 0, 0)
+        expires = end_of_sign_in_day(now)
+        self.assertEqual(cookie_expiry_ts({"v": 3, "x": expires}, now), expires)
+        self.assertFalse(is_session_expired(now, cookie_expiry_ts({"v": 3, "x": expires}, now)))
 
 
 class StoreProfileTests(unittest.TestCase):

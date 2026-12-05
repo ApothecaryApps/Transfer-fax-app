@@ -33,7 +33,7 @@ from store_profiles import (
     store_missing_fields,
     stores_catalog,
 )
-from idle_timeout import idle_timeout_minutes, is_idle, remaining_idle_ms
+from session_expiry import cookie_expiry_ts, end_of_sign_in_day, is_session_expired, remaining_ms
 
 st.set_page_config(page_title="Pharmacy Transfer Fax", layout="wide")
 
@@ -216,34 +216,44 @@ def _a0_handle_callback():
 
 
 _A0_COOKIE = "a0_session"
-_A0_COOKIE_VERSION = 2  # v2 is a sliding idle window; old 30-day cookies are ignored
+_A0_COOKIE_VERSION = 3  # v3 expires at midnight America/Phoenix of the sign-in day
 
 
-def _idle_secret_raw():
-    try:
-        return st.secrets.get("IDLE_TIMEOUT_MINUTES", 30)
-    except Exception:
-        return 30
+def _session_expires_at_value() -> float:
+    """Expiry already chosen for this sign-in, or midnight tonight if new."""
+    import time
+    existing = st.session_state.get("_session_expires_at")
+    if existing:
+        try:
+            return float(existing)
+        except (TypeError, ValueError):
+            pass
+    return end_of_sign_in_day(time.time())
 
 
-def _idle_timeout_seconds() -> int:
-    return idle_timeout_minutes(_idle_secret_raw()) * 60
+def _session_cookie_max_age() -> int:
+    import time
+    return max(0, int(_session_expires_at_value() - time.time()))
 
 
 def _a0_cookie_make(user: dict) -> str:
-    import base64, json, time
+    import base64, json
     body = base64.urlsafe_b64encode(json.dumps({
         "v": _A0_COOKIE_VERSION,
         "e": user.get("email", ""),
         "p": user.get("phone", ""),
         "n": user.get("name", ""),
-        "x": int(time.time()) + _idle_timeout_seconds(),
+        "x": int(_session_expires_at_value()),
     }).encode()).decode().rstrip("=")
     return f"{body}.{_a0_sign('cookie.' + body, _a0_cfg()['client_secret'])}"
 
 
 def _a0_cookie_read():
-    """Restore Auth0 sign-in from the signed cookie (no PHI: email/phone + name only)."""
+    """Restore Auth0 sign-in from the signed cookie (no PHI: email/phone + name only).
+
+    Old 30-day cookies (no version) are kept only until midnight of the day
+    they were issued, not for the remaining 30 days.
+    """
     import base64, hmac, json, time
     try:
         raw = st.context.cookies.get(_A0_COOKIE)
@@ -253,13 +263,13 @@ def _a0_cookie_read():
         if not hmac.compare_digest(_a0_sign("cookie." + body, _a0_cfg()["client_secret"]), sig):
             return None
         d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-        if d.get("v") != _A0_COOKIE_VERSION:
-            return None  # drop old 30-day cookies
         email = str(d.get("e") or "")
         phone = str(d.get("p") or "")
-        if int(d.get("x", 0)) < time.time() or (not email and not phone):
+        now = time.time()
+        expires = cookie_expiry_ts(d, now)
+        if expires <= now or (not email and not phone):
             return None
-        return {"email": email, "phone": phone, "name": str(d.get("n") or "")}
+        return {"email": email, "phone": phone, "name": str(d.get("n") or ""), "expires_at": expires}
     except Exception:
         return None
 
@@ -276,12 +286,13 @@ def _a0_cookie_js(value: str, max_age: int):
     _browser_cookie_js(_A0_COOKIE, value, max_age)
 
 
-_IDLE_COOKIE = "rx_idle"
+_SESSION_COOKIE = "rx_session"
+_LEGACY_IDLE_COOKIE = "rx_idle"
 _LOGIN_STARTED_COOKIE = "rx_login_started"
 
 
-def _idle_sign_key() -> str:
-    """Key for idle cookies only. Never log or display this."""
+def _session_sign_key() -> str:
+    """Key for session cookies only. Never log or display this."""
     try:
         key = str(st.secrets["auth"].get("cookie_secret") or "")
         if key:
@@ -294,68 +305,80 @@ def _idle_sign_key() -> str:
         return ""
 
 
-def _signed_ts_cookie_make(prefix: str, ttl_sec: int) -> str:
-    import base64, json, time
-    key = _idle_sign_key()
+def _signed_ts_cookie_make(prefix: str, expires_at: float) -> str:
+    import base64, json
+    key = _session_sign_key()
     if not key:
         return ""
     body = base64.urlsafe_b64encode(json.dumps({
         "v": _A0_COOKIE_VERSION,
-        "x": int(time.time()) + int(ttl_sec),
+        "x": int(expires_at),
     }).encode()).decode().rstrip("=")
     return f"{body}.{_a0_sign(prefix + '.' + body, key)}"
 
 
-def _signed_ts_cookie_ok(cookie_name: str, prefix: str) -> bool:
+def _signed_ts_cookie_expiry(cookie_name: str, prefix: str):
+    """Return this cookie's effective expiry, or None if missing/invalid."""
     import base64, hmac, json, time
-    key = _idle_sign_key()
+    key = _session_sign_key()
     if not key:
-        return False
+        return None
     try:
         raw = st.context.cookies.get(cookie_name)
         if not raw:
-            return False
+            return None
         body, sig = raw.rsplit(".", 1)
         if not hmac.compare_digest(_a0_sign(prefix + "." + body, key), sig):
-            return False
+            return None
         d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
-        return d.get("v") == _A0_COOKIE_VERSION and int(d.get("x", 0)) >= time.time()
+        expires = cookie_expiry_ts(d, time.time())
+        return expires if expires > time.time() else None
     except Exception:
-        return False
+        return None
+
+
+def _google_session_cookie_expiry():
+    """Valid Google/session cookie expiry, including a leftover rx_idle cookie."""
+    for name, prefix in ((_SESSION_COOKIE, "session"), (_LEGACY_IDLE_COOKIE, "idle")):
+        expires = _signed_ts_cookie_expiry(name, prefix)
+        if expires:
+            return expires
+    return None
 
 
 def _a0_cookie_sync():
-    """Refresh a sliding idle cookie while signed in, or clear it on sign-out."""
+    """Write a same-day session cookie while signed in, or clear it on sign-out."""
     try:
         if st.session_state.get("_a0_out"):
             _a0_cookie_js("", 0)
-            _browser_cookie_js(_IDLE_COOKIE, "", 0)
+            _browser_cookie_js(_SESSION_COOKIE, "", 0)
+            _browser_cookie_js(_LEGACY_IDLE_COOKIE, "", 0)
             _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
         elif _a0_user():
             st.session_state.pop("_a0_cookie_set", None)
-            _a0_cookie_js(_a0_cookie_make(_a0_user()), _idle_timeout_seconds())
+            _a0_cookie_js(_a0_cookie_make(_a0_user()), _session_cookie_max_age())
         if _is_signed_in() and not st.session_state.get("_a0_out"):
-            token = _signed_ts_cookie_make("idle", _idle_timeout_seconds())
+            token = _signed_ts_cookie_make("session", _session_expires_at_value())
             if token:
-                _browser_cookie_js(_IDLE_COOKIE, token, _idle_timeout_seconds())
+                _browser_cookie_js(_SESSION_COOKIE, token, _session_cookie_max_age())
+                _browser_cookie_js(_LEGACY_IDLE_COOKIE, "", 0)
                 _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
         elif not _is_signed_in():
             # So a Google sign-in that returns within 15 minutes is treated as a fresh login.
-            token = _signed_ts_cookie_make("login", 15 * 60)
+            import time
+            token = _signed_ts_cookie_make("login", time.time() + 15 * 60)
             if token:
                 _browser_cookie_js(_LOGIN_STARTED_COOKIE, token, 15 * 60)
     except Exception:
         pass
 
 
-def _idle_reload_js():
-    """Reload the tab shortly after the idle window ends, even if no one clicks."""
+def _session_expiry_reload_js():
+    """Reload the tab shortly after midnight so a leftover tab signs out."""
     import time
     import streamlit.components.v1 as _c
-    last = st.session_state.get("_last_activity")
-    ms = remaining_idle_ms(time.time(), last, idle_timeout_minutes(_idle_secret_raw()))
-    # Fire after the deadline so the next run is actually idle and signs out
-    # (an early reload would otherwise reset the timer).
+    ms = remaining_ms(time.time(), st.session_state.get("_session_expires_at"))
+    # Fire after the deadline so the next run sees an expired session.
     ms = max(2000, int(ms) + 2000)
     _c.html(
         f"<script>setTimeout(function(){{try{{window.parent.location.reload()}}catch(e){{}}"
@@ -377,19 +400,21 @@ def _phi_session_keys():
     return keys
 
 
-def _force_idle_sign_out():
+def _force_session_sign_out():
     """Clear auth and patient/Rx fields, then return to the sign-in screen."""
     st.session_state.pop("_a0_user", None)
     st.session_state.pop("_sms_phone", None)
     st.session_state.pop("_sms_sent", None)
     st.session_state["_a0_out"] = True
-    st.session_state["_flash_idle_out"] = True
+    st.session_state["_flash_session_expired"] = True
+    st.session_state.pop("_session_expires_at", None)
     st.session_state.pop("_last_activity", None)
     for k in _phi_session_keys():
         st.session_state.pop(k, None)
     try:
         _a0_cookie_js("", 0)
-        _browser_cookie_js(_IDLE_COOKIE, "", 0)
+        _browser_cookie_js(_SESSION_COOKIE, "", 0)
+        _browser_cookie_js(_LEGACY_IDLE_COOKIE, "", 0)
         _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
     except Exception:
         pass
@@ -406,27 +431,31 @@ def _force_idle_sign_out():
     st.rerun()
 
 
-def _enforce_idle_timeout():
-    """Sign out after IDLE_TIMEOUT_MINUTES of inactivity (default 30)."""
+def _enforce_session_expiry():
+    """Sign out at midnight America/Phoenix of the sign-in day (or on manual sign-out)."""
     if not _is_signed_in():
         return
     import time
     now = time.time()
-    last = st.session_state.get("_last_activity")
-    minutes = idle_timeout_minutes(_idle_secret_raw())
-    if is_idle(now, last, minutes):
-        _force_idle_sign_out()
+    expires = st.session_state.get("_session_expires_at")
+    if expires is None:
+        if _a0_user():
+            # Fresh Auth0 login, or a restored cookie whose expiry was already stored.
+            expires = end_of_sign_in_day(now)
+        else:
+            cookie_exp = _google_session_cookie_expiry()
+            if cookie_exp:
+                expires = cookie_exp
+            elif _signed_ts_cookie_expiry(_LOGIN_STARTED_COOKIE, "login") or not _session_sign_key():
+                expires = end_of_sign_in_day(now)
+            else:
+                # Leftover Google sign-in from a previous day.
+                _force_session_sign_out()
+                return
+    if is_session_expired(now, expires):
+        _force_session_sign_out()
         return
-    # New Streamlit session while a prior Google sign-in cookie is still valid:
-    # require a fresh idle cookie, or a recent visit to the sign-in page.
-    # Auth0 v2 cookies already expire with the idle window, so those are allowed.
-    if last is None and not _a0_user() and _idle_sign_key():
-        if not _signed_ts_cookie_ok(_IDLE_COOKIE, "idle") and not _signed_ts_cookie_ok(
-            _LOGIN_STARTED_COOKIE, "login"
-        ):
-            _force_idle_sign_out()
-            return
-    st.session_state["_last_activity"] = now
+    st.session_state["_session_expires_at"] = expires
 
 
 def _a0_sms_start(phone: str) -> None:
@@ -603,14 +632,17 @@ if _auth0_configured():
     if not _a0_user() and not st.session_state.get("_a0_out"):
         _restored = _a0_cookie_read()
         if _restored:
+            expires = _restored.pop("expires_at", None)
             st.session_state["_a0_user"] = _restored
-_enforce_idle_timeout()
+            if expires:
+                st.session_state["_session_expires_at"] = expires
+_enforce_session_expiry()
 _sign_in_box()
 if _auth_configured() or _is_signed_in():
     with st.sidebar:
         _a0_cookie_sync()
         if _is_signed_in():
-            _idle_reload_js()
+            _session_expiry_reload_js()
 
 
 def _log_sign_in_once():
@@ -672,9 +704,8 @@ def _users_gate():
         return
     if not _is_signed_in():
         st.title("Rx Transfer Fax")
-        if st.session_state.pop("_flash_idle_out", False):
-            minutes = idle_timeout_minutes(_idle_secret_raw())
-            st.info(f"You were signed out after {minutes} minutes of inactivity. Please sign in again.")
+        if st.session_state.pop("_flash_session_expired", False):
+            st.info("Your sign-in ended at midnight. Please sign in again.")
         st.info("Please sign in from the sidebar (Google, text code, or email code) to use the app." if _auth0_sms_enabled() else "Please sign in from the sidebar (Google, or email code) to use the app.")
         st.markdown(_SMS_CONSENT_MD)
         st.stop()

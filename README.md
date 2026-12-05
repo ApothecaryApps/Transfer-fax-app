@@ -20,12 +20,8 @@ authorize_params = { connection = "email" }
 Never commit the real secret. Email-code sign-ins are written to SignInLog like Google ones.
 
 
-## Store switch and idle sign-out
+## Store switch and daily sign-out
 
 The transfer form has a "your pharmacy" selector (Western Drug and St. John's Drug). Store details live in `store_profiles.py`. Western's on-form defaults are unchanged. St. John's Drug address, phone, and fax come from the directory; NPI and staff names were not on file, so those fields start blank.
 
-Sign-in now ends after 30 minutes of inactivity (shared pharmacy PCs). To change that, add this Streamlit secret (minutes, whole number):
-
-```toml
-IDLE_TIMEOUT_MINUTES = 30
-```
+A sign-in lasts until midnight America/Phoenix of the day the user signed in, or until they sign out themselves. There is no idle timeout.
