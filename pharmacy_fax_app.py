@@ -26,6 +26,14 @@ from pharmacy_sheet import (
     cleanup_old_faxes,
     is_deleted,
 )
+from store_profiles import (
+    DEFAULT_STORE_ID,
+    form_values_for_store,
+    get_store,
+    store_missing_fields,
+    stores_catalog,
+)
+from idle_timeout import idle_timeout_minutes, is_idle, remaining_idle_ms
 
 st.set_page_config(page_title="Pharmacy Transfer Fax", layout="wide")
 
@@ -208,16 +216,28 @@ def _a0_handle_callback():
 
 
 _A0_COOKIE = "a0_session"
-_A0_COOKIE_DAYS = 30
+_A0_COOKIE_VERSION = 2  # v2 is a sliding idle window; old 30-day cookies are ignored
+
+
+def _idle_secret_raw():
+    try:
+        return st.secrets.get("IDLE_TIMEOUT_MINUTES", 30)
+    except Exception:
+        return 30
+
+
+def _idle_timeout_seconds() -> int:
+    return idle_timeout_minutes(_idle_secret_raw()) * 60
 
 
 def _a0_cookie_make(user: dict) -> str:
     import base64, json, time
     body = base64.urlsafe_b64encode(json.dumps({
+        "v": _A0_COOKIE_VERSION,
         "e": user.get("email", ""),
         "p": user.get("phone", ""),
         "n": user.get("name", ""),
-        "x": int(time.time()) + _A0_COOKIE_DAYS * 86400,
+        "x": int(time.time()) + _idle_timeout_seconds(),
     }).encode()).decode().rstrip("=")
     return f"{body}.{_a0_sign('cookie.' + body, _a0_cfg()['client_secret'])}"
 
@@ -233,6 +253,8 @@ def _a0_cookie_read():
         if not hmac.compare_digest(_a0_sign("cookie." + body, _a0_cfg()["client_secret"]), sig):
             return None
         d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        if d.get("v") != _A0_COOKIE_VERSION:
+            return None  # drop old 30-day cookies
         email = str(d.get("e") or "")
         phone = str(d.get("p") or "")
         if int(d.get("x", 0)) < time.time() or (not email and not phone):
@@ -242,22 +264,169 @@ def _a0_cookie_read():
         return None
 
 
-def _a0_cookie_js(value: str, max_age: int):
+def _browser_cookie_js(name: str, value: str, max_age: int):
     import json
     import streamlit.components.v1 as _c
-    v = json.dumps(f"{_A0_COOKIE}={value}; Max-Age={max_age}; Path=/; SameSite=Lax; Secure")
+    v = json.dumps(f"{name}={value}; Max-Age={max_age}; Path=/; SameSite=Lax; Secure")
     _c.html(f"<script>try{{window.parent.document.cookie={v};}}catch(e){{}}"
             f"try{{document.cookie={v};}}catch(e){{}}</script>", height=0)
 
 
-def _a0_cookie_sync():
+def _a0_cookie_js(value: str, max_age: int):
+    _browser_cookie_js(_A0_COOKIE, value, max_age)
+
+
+_IDLE_COOKIE = "rx_idle"
+_LOGIN_STARTED_COOKIE = "rx_login_started"
+
+
+def _idle_sign_key() -> str:
+    """Key for idle cookies only. Never log or display this."""
     try:
-        if st.session_state.pop("_a0_cookie_set", False) and _a0_user():
-            _a0_cookie_js(_a0_cookie_make(_a0_user()), _A0_COOKIE_DAYS * 86400)
-        elif st.session_state.get("_a0_out"):
-            _a0_cookie_js("", 0)
+        key = str(st.secrets["auth"].get("cookie_secret") or "")
+        if key:
+            return key
     except Exception:
         pass
+    try:
+        return str(_a0_cfg()["client_secret"])
+    except Exception:
+        return ""
+
+
+def _signed_ts_cookie_make(prefix: str, ttl_sec: int) -> str:
+    import base64, json, time
+    key = _idle_sign_key()
+    if not key:
+        return ""
+    body = base64.urlsafe_b64encode(json.dumps({
+        "v": _A0_COOKIE_VERSION,
+        "x": int(time.time()) + int(ttl_sec),
+    }).encode()).decode().rstrip("=")
+    return f"{body}.{_a0_sign(prefix + '.' + body, key)}"
+
+
+def _signed_ts_cookie_ok(cookie_name: str, prefix: str) -> bool:
+    import base64, hmac, json, time
+    key = _idle_sign_key()
+    if not key:
+        return False
+    try:
+        raw = st.context.cookies.get(cookie_name)
+        if not raw:
+            return False
+        body, sig = raw.rsplit(".", 1)
+        if not hmac.compare_digest(_a0_sign(prefix + "." + body, key), sig):
+            return False
+        d = json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+        return d.get("v") == _A0_COOKIE_VERSION and int(d.get("x", 0)) >= time.time()
+    except Exception:
+        return False
+
+
+def _a0_cookie_sync():
+    """Refresh a sliding idle cookie while signed in, or clear it on sign-out."""
+    try:
+        if st.session_state.get("_a0_out"):
+            _a0_cookie_js("", 0)
+            _browser_cookie_js(_IDLE_COOKIE, "", 0)
+            _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
+        elif _a0_user():
+            st.session_state.pop("_a0_cookie_set", None)
+            _a0_cookie_js(_a0_cookie_make(_a0_user()), _idle_timeout_seconds())
+        if _is_signed_in() and not st.session_state.get("_a0_out"):
+            token = _signed_ts_cookie_make("idle", _idle_timeout_seconds())
+            if token:
+                _browser_cookie_js(_IDLE_COOKIE, token, _idle_timeout_seconds())
+                _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
+        elif not _is_signed_in():
+            # So a Google sign-in that returns within 15 minutes is treated as a fresh login.
+            token = _signed_ts_cookie_make("login", 15 * 60)
+            if token:
+                _browser_cookie_js(_LOGIN_STARTED_COOKIE, token, 15 * 60)
+    except Exception:
+        pass
+
+
+def _idle_reload_js():
+    """Reload the tab shortly after the idle window ends, even if no one clicks."""
+    import time
+    import streamlit.components.v1 as _c
+    last = st.session_state.get("_last_activity")
+    ms = remaining_idle_ms(time.time(), last, idle_timeout_minutes(_idle_secret_raw()))
+    # Fire after the deadline so the next run is actually idle and signs out
+    # (an early reload would otherwise reset the timer).
+    ms = max(2000, int(ms) + 2000)
+    _c.html(
+        f"<script>setTimeout(function(){{try{{window.parent.location.reload()}}catch(e){{}}"
+        f"try{{location.reload()}}catch(e){{}}}},{ms});</script>",
+        height=0,
+    )
+
+
+def _phi_session_keys():
+    keys = [
+        "pat_name", "pat_dob", "rx_list", "recv_name", "recv_fax",
+        "recv_dea", "recv_npi", "pharmacy_hits", "_preview_shown",
+        "_pending_recv_name", "_pending_recv_fax", "_scan_msg", "_scan_raw",
+        "_applied_store_id", "selected_store_id",
+        "req_name", "req_address", "req_citystatezip", "req_phone", "req_fax",
+        "req_dea", "req_npi", "pharmacist_name", "tech_name",
+    ]
+    keys += [k for k in list(st.session_state.keys()) if str(k).startswith("rx_") or str(k).startswith("_scan")]
+    return keys
+
+
+def _force_idle_sign_out():
+    """Clear auth and patient/Rx fields, then return to the sign-in screen."""
+    st.session_state.pop("_a0_user", None)
+    st.session_state.pop("_sms_phone", None)
+    st.session_state.pop("_sms_sent", None)
+    st.session_state["_a0_out"] = True
+    st.session_state["_flash_idle_out"] = True
+    st.session_state.pop("_last_activity", None)
+    for k in _phi_session_keys():
+        st.session_state.pop(k, None)
+    try:
+        _a0_cookie_js("", 0)
+        _browser_cookie_js(_IDLE_COOKIE, "", 0)
+        _browser_cookie_js(_LOGIN_STARTED_COOKIE, "", 0)
+    except Exception:
+        pass
+    google = False
+    try:
+        google = bool(getattr(st.user, "is_logged_in", False))
+    except Exception:
+        google = False
+    if google:
+        try:
+            st.logout()
+        except Exception:
+            pass
+    st.rerun()
+
+
+def _enforce_idle_timeout():
+    """Sign out after IDLE_TIMEOUT_MINUTES of inactivity (default 30)."""
+    if not _is_signed_in():
+        return
+    import time
+    now = time.time()
+    last = st.session_state.get("_last_activity")
+    minutes = idle_timeout_minutes(_idle_secret_raw())
+    if is_idle(now, last, minutes):
+        _force_idle_sign_out()
+        return
+    # New Streamlit session while a prior Google sign-in cookie is still valid:
+    # require a fresh idle cookie, or a recent visit to the sign-in page.
+    # Auth0 v2 cookies already expire with the idle window, so those are allowed.
+    if last is None and not _a0_user() and _idle_sign_key():
+        if not _signed_ts_cookie_ok(_IDLE_COOKIE, "idle") and not _signed_ts_cookie_ok(
+            _LOGIN_STARTED_COOKIE, "login"
+        ):
+            _force_idle_sign_out()
+            return
+    st.session_state["_last_activity"] = now
 
 
 def _a0_sms_start(phone: str) -> None:
@@ -435,10 +604,13 @@ if _auth0_configured():
         _restored = _a0_cookie_read()
         if _restored:
             st.session_state["_a0_user"] = _restored
+_enforce_idle_timeout()
 _sign_in_box()
-if _auth0_configured():
+if _auth_configured() or _is_signed_in():
     with st.sidebar:
         _a0_cookie_sync()
+        if _is_signed_in():
+            _idle_reload_js()
 
 
 def _log_sign_in_once():
@@ -500,6 +672,9 @@ def _users_gate():
         return
     if not _is_signed_in():
         st.title("Rx Transfer Fax")
+        if st.session_state.pop("_flash_idle_out", False):
+            minutes = idle_timeout_minutes(_idle_secret_raw())
+            st.info(f"You were signed out after {minutes} minutes of inactivity. Please sign in again.")
         st.info("Please sign in from the sidebar (Google, text code, or email code) to use the app." if _auth0_sms_enabled() else "Please sign in from the sidebar (Google, or email code) to use the app.")
         st.markdown(_SMS_CONSENT_MD)
         st.stop()
@@ -682,6 +857,27 @@ div[data-testid="stVerticalBlockBorderWrapper"] {
 st.title("🧾 Pharmacy Prescription Transfer Fax Generator")
 st.markdown("**Live with SRFax**")
 
+def _western_npi_secret() -> str:
+    try:
+        return str(st.secrets.get("WESTERN_NPI", "") or "")
+    except Exception:
+        return ""
+
+_STORES = stores_catalog(western_npi=_western_npi_secret())
+if "selected_store_id" not in st.session_state:
+    st.session_state.selected_store_id = DEFAULT_STORE_ID
+_sel = st.session_state.selected_store_id
+if st.session_state.get("_applied_store_id") != _sel:
+    _store = get_store(_STORES, _sel) or get_store(_STORES, DEFAULT_STORE_ID)
+    for _k, _v in form_values_for_store(_store).items():
+        st.session_state[_k] = _v
+    st.session_state["_applied_store_id"] = _store["id"]
+    st.session_state["selected_store_id"] = _store["id"]
+_active_store = get_store(_STORES, st.session_state["selected_store_id"]) or get_store(_STORES, DEFAULT_STORE_ID)
+st.markdown(
+    f"**Sending as: {_active_store['req_name']} — {_active_store['req_citystatezip']}**"
+)
+
 # ---------- Session defaults ----------
 if "add_open" not in st.session_state:
     st.session_state.add_open = False
@@ -730,29 +926,44 @@ for _k in ("recv_dea", "recv_npi"):
 # ========== YOUR PHARMACY (requesting) ==========
 with st.container(border=True):
     st.markdown('<p class="section-label req">Your pharmacy (requesting)</p>', unsafe_allow_html=True)
+    _store_ids = [s["id"] for s in _STORES]
+    st.selectbox(
+        "Which pharmacy are you sending from?",
+        options=_store_ids,
+        format_func=lambda sid: (get_store(_STORES, sid) or {}).get("label", sid),
+        key="selected_store_id",
+        help="Fills the fields below. You can still edit them for this fax. Your last choice is kept until you sign out.",
+    )
+    _missing = store_missing_fields(_active_store)
+    if _missing:
+        st.warning(
+            "This store profile is missing "
+            + ", ".join(_missing)
+            + ". Fill them in below if you have them — they were not on file, so they were left blank."
+        )
     r1, r2, r3, r4 = st.columns([2.2, 2.2, 1.4, 1.4])
     with r1:
-        req_name = st.text_input("Pharmacy Name", "Western Drug")
+        req_name = st.text_input("Pharmacy Name", key="req_name")
     with r2:
-        req_address = st.text_input("Address", "106 East Main Street")
+        req_address = st.text_input("Address", key="req_address")
     with r3:
-        req_phone = st.text_input("Phone", "(928) 333-4321")
+        req_phone = st.text_input("Phone", key="req_phone")
     with r4:
-        req_fax = st.text_input("Fax", "(928) 333-4328")
+        req_fax = st.text_input("Fax", key="req_fax")
 
     r5, r6, r7 = st.columns([2, 2, 2])
     with r5:
-        req_citystatezip = st.text_input("City, State ZIP", "Springerville, AZ 85938")
+        req_citystatezip = st.text_input("City, State ZIP", key="req_citystatezip")
     with r6:
-        pharmacist_name = st.text_input("Supervising Pharmacist", "Craig Mathews, PharmD")
+        pharmacist_name = st.text_input("Supervising Pharmacist", key="pharmacist_name")
     with r7:
-        tech_name = st.text_input("Technician", "Dantae Stires")
+        tech_name = st.text_input("Technician", key="tech_name")
 
     r8, r9, r10 = st.columns([2, 2, 2])
     with r8:
-        req_dea = st.text_input("Pharmacy DEA #", "", placeholder="e.g. AB1234567")
+        req_dea = st.text_input("Pharmacy DEA #", key="req_dea", placeholder="e.g. AB1234567")
     with r9:
-        req_npi = st.text_input("Pharmacy NPI", str(st.secrets.get("WESTERN_NPI", "1285749200")), placeholder="10 digits", max_chars=10)
+        req_npi = st.text_input("Pharmacy NPI", key="req_npi", placeholder="10 digits", max_chars=10)
     with r10:
         st.write("")
         if st.button("🔎 Check NPI", key="npi_check", use_container_width=True):
@@ -1051,7 +1262,9 @@ def build_pdf_bytes() -> bytes:
 
     story = []
     story.append(Paragraph(f"<b>{fax_title}</b>", styles["Heading1"]))
-    story.append(Spacer(1, 12))
+    story.append(Spacer(1, 8))
+    story.append(Paragraph(f"<b>SENDING FROM: {req_name}</b>", styles["Heading2"]))
+    story.append(Spacer(1, 8))
     story.append(
         Paragraph(
             f"<b>{req_name}</b><br/>{req_address}<br/>{req_citystatezip}<br/>"
@@ -1118,6 +1331,14 @@ with st.container(border=True):
     if _flash_fail:
         st.error(f"❌ {_flash_fail} Form cleared — please re-enter and try again.")
     _attempted = False
+    st.info(
+        f"**Check the sending pharmacy before you send:** {req_name} — {req_address}, "
+        f"{req_citystatezip}. Phone {req_phone}. Fax {req_fax}."
+        + (f" NPI {req_npi}." if (req_npi or "").strip() else " NPI not entered.")
+        + (f" Pharmacist: {pharmacist_name}." if (pharmacist_name or "").strip() else " No supervising pharmacist entered.")
+    )
+    if _missing:
+        st.warning("Missing from this store profile: " + ", ".join(_missing) + ".")
     _preview_on = st.toggle("Preview PDF before sending", value=True, key="preview_on")
     _go = False
     if not _preview_on:
